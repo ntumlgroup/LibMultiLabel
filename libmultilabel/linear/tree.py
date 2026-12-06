@@ -403,18 +403,65 @@ def _flatten_model(root: Node) -> tuple[linear.FlatModel, np.ndarray]:
 
     root.dfs(visit)
 
+    # w.shape[1] is the number of labels/metalabels of each node
+    node_ptr = np.cumsum([0] + list(map(lambda w: w.shape[1], weights)))
+
     model = linear.FlatModel(
         name="flattened-tree",
-        weights=sparse.hstack(weights, "csc"),
+        weights=_hstack_csc(weights),
         bias=bias,
         thresholds=0,
         multiclass=False,
     )
-
-    # w.shape[1] is the number of labels/metalabels of each node
-    node_ptr = np.cumsum([0] + list(map(lambda w: w.shape[1], weights)))
-
     return model, node_ptr
+
+
+def _hstack_csc(weights: list) -> sparse.csc_matrix:
+    n_rows = weights[0].shape[0]
+    n_cols = sum(b.shape[1] for b in weights)
+    nnz = sum(int(b.indptr[-1] - b.indptr[0]) for b in weights)
+
+    # np.empty only occupy virtual memory
+    data = np.empty(nnz, dtype=np.result_type(*[b.dtype for b in weights]))
+    indices = np.empty(nnz, dtype=np.int32)  # need further check for the dtype
+    indptr = np.empty(n_cols + 1, dtype=np.int32)
+    indptr[0] = 0
+
+    trim_interval = min(1 << 30, nnz * (data.itemsize + indices.itemsize) // 8)
+    pos = col = released = 0
+    for i in range(len(weights)):
+        b = weights[i]
+        s, e = int(b.indptr[0]), int(b.indptr[-1])
+        n, c = e-s, b.shape[1]
+        data[pos : pos+n] = b.data[s:e]
+        indices[pos : pos+n] = b.indices[s:e]
+        indptr[col+1 : col+c+1] = b.indptr[1:] - s + pos
+        pos += n
+        col += c
+        weights[i] = b = None # release to heap
+        released += n * (data.itemsize + indices.itemsize)
+        if released > trim_interval: # release to OS
+            _malloc_trim()
+            released = 0
+    _malloc_trim()
+    return sparse.csc_matrix((data, indices, indptr), shape=(n_rows, n_cols))
+
+
+def _malloc_trim():
+    global libc
+    if libc is None:
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        except (OSError, AttributeError):
+            libc = False
+    if libc:
+        libc.malloc_trim(0)
+
+
+libc = None
 
 
 class EnsembleTreeModel:
